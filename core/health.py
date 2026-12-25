@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -15,7 +16,8 @@ __all__ = [
     "main",
 ]
 
-HEARTBEAT_FILE = "/tmp/rplay-live-dl-heartbeat"
+# Docker 內是 /tmp；Windows 沒有 /tmp，改用系統暫存目錄
+HEARTBEAT_FILE = str(Path(tempfile.gettempdir()) / "rplay-live-dl-heartbeat")
 _FUTURE_MTIME_TOLERANCE_SECONDS = 0.001
 
 

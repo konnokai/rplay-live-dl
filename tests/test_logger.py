@@ -313,7 +313,7 @@ class TestRotatingFileHandlerLazyCreation:
 
         logger.info("hello world")
 
-        assert "hello world" in log_file.read_text()
+        assert "hello world" in log_file.read_text(encoding="utf-8")
 
     def test_rollover_does_not_crash_or_lose_messages(
         self, logs_dir, make_logger, capsys
@@ -338,7 +338,8 @@ class TestRotatingFileHandlerLazyCreation:
         assert (logs_dir / f"{logger_name}.log.1").exists()
 
         all_content = "".join(
-            f.read_text() for f in logs_dir.glob(f"{logger_name}.log*")
+            f.read_text(encoding="utf-8")
+            for f in logs_dir.glob(f"{logger_name}.log*")
         )
         for msg in messages:
             assert msg in all_content

@@ -18,8 +18,8 @@ def test_version_is_valid_semver():
 def test_release_image_references_use_latest():
     """Test that published image references track :latest instead of stale pinned tags."""
     root = Path(__file__).resolve().parents[1]
-    compose = (root / "docker-compose.yaml").read_text()
-    readme = (root / "README.md").read_text()
+    compose = (root / "docker-compose.yaml").read_text(encoding="utf-8")
+    readme = (root / "README.md").read_text(encoding="utf-8")
 
     assert re.search(
         r"^\s*image:\s+paverz/rplay-live-dl:latest\s*$", compose, re.MULTILINE
