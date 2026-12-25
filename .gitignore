@@ -9,6 +9,7 @@ config/config.yaml
 .venv/
 archive/
 logs/
+runtime/
 .worktrees/
 poetry.toml
 pyrightconfig.json

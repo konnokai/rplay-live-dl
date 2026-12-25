@@ -14,7 +14,7 @@ from core.env import EnvConfig, EnvConfigError, load_env
 from core.logger import cleanup_old_logs, configure_logging, setup_logger
 from core.notifications import STARTUP_AUTH_DETAIL, DiscordNotifier
 from core.orphan_recovery import recover_orphaned_sessions
-from core.rplay import RPlayAPI, RPlayAPIError, RPlayAuthError
+from core.rplay import RPlayAPI, RPlayAPIError, RPlayAuthError, RPlayBrowserCheckError
 from core.scheduler import run_scheduler
 from models.notification import Notification, NotificationKind
 
@@ -129,6 +129,7 @@ def _run_application(
         user_oid=env.user_oid,
         refresh_token=env.refresh_token,
         token_refresh_leeway_seconds=env.token_refresh_leeway_seconds,
+        browser_pass_file=env.browser_pass_file,
     )
     try:
         try:
@@ -143,6 +144,10 @@ def _run_application(
                 "Please update REFRESH_TOKEN and USER_OID in your .env file, then restart."
             )
             sys.exit(1)
+        except RPlayBrowserCheckError as exc:
+            logger.warning(
+                f"Browser check failed at startup (continuing; will retry while running): {exc}"
+            )
         except RPlayAPIError as exc:
             # RPlayConnectionError is an RPlayAPIError, the monitor owns retries.
             logger.warning(

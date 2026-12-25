@@ -6,6 +6,7 @@ from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_va
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from core.constants import (
+    DEFAULT_BROWSER_PASS_FILE,
     DEFAULT_DISK_CRITICAL_GB,
     DEFAULT_DISK_RECOVERY_MARGIN_GB,
     DEFAULT_DISK_REMINDER_SECONDS,
@@ -56,6 +57,10 @@ class EnvConfig(BaseSettings):
         default=DEFAULT_TOKEN_REFRESH_LEEWAY_SECONDS,
         description="Refresh before key2 when the JWT has fewer seconds remaining",
         ge=0,
+    )
+    browser_pass_file: str = Field(
+        default=DEFAULT_BROWSER_PASS_FILE,
+        description="File with the short-lived RPlay x-browser-pass value",
     )
     interval: int = Field(
         default=DEFAULT_INTERVAL,

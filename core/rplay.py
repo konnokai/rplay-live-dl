@@ -4,7 +4,8 @@ import base64
 import json
 import math
 import time
-from typing import Callable, List
+from datetime import datetime, timezone
+from typing import Callable, Dict, Iterable, List, Optional
 from urllib.parse import urlencode
 
 import requests
@@ -31,6 +32,7 @@ __all__ = [
     "RPlayAPI",
     "RPlayAPIError",
     "RPlayAuthError",
+    "RPlayBrowserCheckError",
     "RPlayConnectionError",
 ]
 
@@ -45,6 +47,26 @@ class RPlayAuthError(RPlayAPIError):
 
 class RPlayConnectionError(RPlayAPIError):
     pass
+
+
+class RPlayBrowserCheckError(RPlayAPIError):
+    """RPlay 需要瀏覽器檢查；browser pass 檔案可能過期或不存在。"""
+
+
+def _browser_check_required(response) -> bool:
+    if response.headers.get("x-browser-check") == "required":
+        return True
+    if response.status_code != 403:
+        return False
+    try:
+        body = response.json()
+    except Exception:
+        return False
+    return isinstance(body, dict) and body.get("code") == "BROWSER_CHECK_REQUIRED"
+
+
+class _PlaybackDeniedError(Exception):
+    """play-urls refused this viewer (403): likely paid or private, not bad credentials."""
 
 
 class _RetryableStatusCodeError(Exception):
@@ -62,6 +84,7 @@ class RPlayAPI:
         user_oid: str,
         refresh_token: str,
         token_refresh_leeway_seconds: int = DEFAULT_TOKEN_REFRESH_LEEWAY_SECONDS,
+        browser_pass_file: str = "",
     ) -> None:
         refresh_token = refresh_token.strip()
         self.base_url = base_url.rstrip("/")
@@ -69,6 +92,7 @@ class RPlayAPI:
         self.auth_token = ""
         self.refresh_token = refresh_token
         self.token_refresh_leeway_seconds = token_refresh_leeway_seconds
+        self.browser_pass_file = browser_pass_file
         self._token_expires_at: float | None = None
         self.headers = DEFAULT_HTTP_HEADERS.copy()
         self.logger = setup_logger("RPlayAPI")
@@ -76,6 +100,16 @@ class RPlayAPI:
 
     def set_base_url(self, base_url: str) -> None:
         self.base_url = base_url.rstrip("/")
+
+    def _browser_pass_headers(self) -> dict[str, str]:
+        if not self.browser_pass_file:
+            return {}
+        try:
+            with open(self.browser_pass_file, encoding="utf-8") as pass_file:
+                pass_value = pass_file.read().strip()
+        except OSError:
+            return {}
+        return {"x-browser-pass": pass_value} if pass_value else {}
 
     def _build_retrying(self, operation: str) -> Retrying:
         return Retrying(
@@ -114,66 +148,165 @@ class RPlayAPI:
 
         return _callback
 
-    def get_livestream_status(self) -> List[LiveStream]:
-        """Raises RPlayAuthError on 401/403 and RPlayConnectionError on timeout or lost connection."""
-        url = f"{self.base_url}/live/livestreams"
+    def get_livestream_status(self, creator_oids: Iterable[str]) -> List[LiveStream]:
+        """Live streams among creator_oids.
 
+        Raises RPlayAuthError on 401, RPlayBrowserCheckError when RPlay gates the
+        endpoint, and RPlayConnectionError on timeout or lost connection.
+        """
         try:
-            return self._build_retrying("Fetching livestream status")(
-                self._request_livestream_status
-            )
+            streams = []
+            for creator_oid in creator_oids:
+                stream = self._check_creator_live(creator_oid)
+                if stream is not None:
+                    streams.append(stream)
+            return streams
 
         except requests.exceptions.Timeout:
-            self.logger.error(f"Timeout while fetching livestream status from {url}")
+            self.logger.error("Timeout while fetching livestream status")
             raise RPlayConnectionError("Request timed out")
 
-        except requests.exceptions.ConnectionError as exc:
-            self.logger.error(
-                f"Connection error while fetching livestream status: {exc}"
-            )
-            raise RPlayConnectionError(f"Connection failed: {exc}")
+        except requests.exceptions.ConnectionError:
+            self.logger.error("Connection error while fetching livestream status")
+            raise RPlayConnectionError("Connection failed")
 
         except _RetryableStatusCodeError as exc:
             self.logger.error(f"HTTP error while fetching livestream status: {exc}")
             raise RPlayAPIError(f"HTTP error: {exc}")
 
         except requests.exceptions.HTTPError as exc:
-            self.logger.error(f"HTTP error while fetching livestream status: {exc}")
-            raise RPlayAPIError(f"HTTP error: {exc}")
+            status = exc.response.status_code if exc.response is not None else "error"
+            self.logger.error(f"HTTP error while fetching livestream status: {status}")
+            raise RPlayAPIError(f"HTTP error: {status}")
 
-        except RPlayAuthError:
+        except RPlayAPIError:
             raise
 
         except Exception as exc:
-            self.logger.exception(
-                f"Unexpected error while fetching livestream status: {exc}"
+            # Message suppressed on purpose: play-urls requests carry the JWT.
+            self.logger.error(
+                f"Unexpected error while fetching livestream status: {type(exc).__name__}"
             )
-            raise RPlayAPIError(f"Unexpected error: {exc}")
+            raise RPlayAPIError(f"Unexpected error: {type(exc).__name__}")
 
-    def _request_livestream_status(self) -> List[LiveStream]:
+    def _check_creator_live(self, creator_oid: str) -> Optional[LiveStream]:
+        # /live/play 才是判斷開台的依據；play-urls 對離線實況主也可能給網址，
+        # 直接拉會 404，所以只用來取播放 URL。
+        metadata = self._build_retrying("Fetching stream metadata")(
+            self._request_play_metadata, creator_oid
+        )
+        if metadata.get("streamState") != "live":
+            return None
+        started_at = metadata.get("streamStartTime")
+        if not isinstance(started_at, str):
+            started_at = datetime.now(timezone.utc).replace(microsecond=0)
+        stream_oid = metadata.get("oid") or metadata.get("_id") or creator_oid
+        return LiveStream(
+            _id=metadata.get("_id") or stream_oid,
+            oid=stream_oid,
+            creatorOid=creator_oid,
+            creatorNickname=metadata.get("creatorNickname") or creator_oid,
+            title=metadata.get("title") or "",
+            description=metadata.get("description"),
+            hashtags=metadata.get("hashtags") or [],
+            isAdultContent=bool(metadata.get("isAdultContent")),
+            streamStartTime=started_at,
+            streamState="live",
+        )
+
+    def _request_play_urls(self, creator_oid: str) -> Optional[Dict]:
+        """The website's playback-auth call: URLs while live, null otherwise."""
+        self._ensure_valid_token()
         response = self._session.get(
-            f"{self.base_url}/live/livestreams",
-            headers=self.headers,
+            f"{self.base_url}/live/bytedance/play-urls",
+            params={
+                "creatorId": creator_oid,
+                "userId": self.user_oid,
+                "token": self.auth_token,
+                "key": "",
+                "watching": "0",
+            },
+            headers={**self.headers, **self._browser_pass_headers()},
             timeout=DEFAULT_REQUEST_TIMEOUT,
         )
-        if response.status_code in (401, 403):
-            raise RPlayAuthError(
-                "Authentication failed while fetching livestream status"
-            )
+        if _browser_check_required(response):
+            # Applies to every creator, so fail the whole poll instead of skipping one.
+            raise RPlayBrowserCheckError("RPlay browser pass is missing or expired")
+        if response.status_code == 401:
+            raise RPlayAuthError("Authentication failed while fetching playback URLs")
+        if response.status_code == 403:
+            raise _PlaybackDeniedError()
         if response.status_code in RETRY_STATUS_CODES:
             raise _RetryableStatusCodeError(response.status_code)
         response.raise_for_status()
-        return [LiveStream(**stream) for stream in response.json()]
+        data = response.json()
+        if not isinstance(data, dict) or not isinstance(data.get("playUrls"), dict):
+            return None
+        return data
 
-    def get_stream_url(self, creator_oid: str, stream_key: str) -> str:
-        params = urlencode(
-            {
-                "creatorOid": creator_oid,
-                "key2": stream_key,
-            }
+    def _request_play_metadata(self, creator_oid: str) -> Dict:
+        response = self._session.get(
+            f"{self.base_url}/live/play",
+            params={"creatorOid": creator_oid},
+            headers={**self.headers, **self._browser_pass_headers()},
+            timeout=DEFAULT_REQUEST_TIMEOUT,
         )
+        if _browser_check_required(response):
+            raise RPlayBrowserCheckError("RPlay browser pass is missing or expired")
+        if response.status_code == 401:
+            raise RPlayAuthError("Authentication failed while fetching stream metadata")
+        if response.status_code in RETRY_STATUS_CODES:
+            raise _RetryableStatusCodeError(response.status_code)
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            raise RPlayAPIError("Invalid stream metadata response")
+        return data
 
-        return f"{self.base_url}/live/stream/playlist.m3u8?{params}"
+    def get_stream_url(self, creator_oid: str, stream_key: str = "") -> str:
+        """Fresh playback URL. Signed URLs expire within minutes, so call per attempt.
+
+        stream_key is accepted for callers that still fetch key2; playback no longer uses it.
+        """
+        try:
+            data = self._build_retrying("Fetching playback URLs")(
+                self._request_play_urls, creator_oid
+            )
+        except _PlaybackDeniedError:
+            raise RPlayAPIError("Playback denied (paid or private stream?)") from None
+        except _RetryableStatusCodeError as exc:
+            raise RPlayAPIError(f"Failed to get playback URL: {exc}") from None
+        except requests.exceptions.Timeout:
+            raise RPlayConnectionError(
+                "Request timed out while getting playback URL"
+            ) from None
+        except requests.exceptions.ConnectionError:
+            raise RPlayConnectionError(
+                "Connection failed while getting playback URL"
+            ) from None
+        except requests.exceptions.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else "error"
+            raise RPlayAPIError(f"Failed to get playback URL: HTTP {status}") from None
+        if data is None:
+            raise RPlayAPIError("No playback URL: stream is not live")
+
+        urls = data["playUrls"]
+        # "ud" (1080p) is only returned once the viewer has unlocked it for this
+        # creator on the website; otherwise hd (720p) is the best offered.
+        base = next((urls[q] for q in ("ud", "hd", "sd", "ld") if urls.get(q)), None)
+        if not isinstance(base, str):
+            raise RPlayAPIError("No playback URL in response")
+        if data.get("mode") == "legacy":
+            # Same shape the website builds for legacy (non-BytePlus) streams.
+            params = urlencode(
+                {
+                    "creatorId": creator_oid,
+                    "userId": self.user_oid,
+                    "token": self.auth_token,
+                }
+            )
+            return f"{base}?{params}&resolution=hd"
+        return base
 
     def validate_credentials(self) -> None:
         """Check REFRESH_TOKEN and USER_OID by fetching one stream key."""
@@ -317,10 +450,16 @@ class RPlayAPI:
         )
         response = self._session.get(
             url,
-            headers={**self.headers, "Authorization": self.auth_token},
+            headers={
+                **self.headers,
+                **self._browser_pass_headers(),
+                "Authorization": self.auth_token,
+            },
             timeout=DEFAULT_REQUEST_TIMEOUT,
         )
         status_code = response.status_code
+        if _browser_check_required(response):
+            raise RPlayBrowserCheckError("RPlay browser pass is missing or expired")
         if status_code in (401, 403):
             raise RPlayAuthError(
                 "Authentication failed. Please check your REFRESH_TOKEN and USER_OID."

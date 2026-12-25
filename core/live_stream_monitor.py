@@ -48,7 +48,13 @@ from .logger import bind, clip, setup_logger
 from .notifications import INSUFFICIENT_SPACE_DETAIL, DiscordNotifier
 from .orphan_recovery import install_merge_output_without_overwrite
 from .recording_metadata import recording_metadata, utc_timestamp
-from .rplay import RPlayAPI, RPlayAPIError, RPlayAuthError, RPlayConnectionError
+from .rplay import (
+    RPlayAPI,
+    RPlayAPIError,
+    RPlayAuthError,
+    RPlayBrowserCheckError,
+    RPlayConnectionError,
+)
 from .utils import (
     fit_filename_component_bytes,
     format_merge_failure,
@@ -192,6 +198,7 @@ class LiveStreamMonitor:
         self._monitored_count = 0
         self._last_status: Dict[str, int] = {"active_downloads": 0, "monitored_live": 0}
         self._auth_error_notified = False
+        self._browser_check_notified = False
         # Per cycle only, no TTL: key2 is user-scoped, not creator-scoped.
         self._cycle_stream_key: Optional[str] = None
         self._cycle_key_fetch_auth_failed = False
@@ -341,7 +348,9 @@ class LiveStreamMonitor:
         self._cycle_key_fetch_auth_failed = False
         try:
             self._update_downloaders()
-            live_streams = self.api_client.get_livestream_status()
+            with self._state_lock:
+                creator_oids = list(self.monitored_creators)
+            live_streams = self.api_client.get_livestream_status(creator_oids)
             # Recorded before any download starts, so a session that fails fast
             # is judged against the list this very poll read.
             with self._state_lock:
@@ -371,6 +380,9 @@ class LiveStreamMonitor:
         except RPlayConnectionError as exc:
             self.logger.warning(f"Connection error (will retry): {exc}")
             self._mark_check_failed()
+        except RPlayBrowserCheckError as exc:
+            self._log_browser_check(f"Live detection blocked: {exc}")
+            self._mark_check_failed()
         except RPlayAPIError as exc:
             self.logger.error(f"API error: {exc}")
             self._mark_check_failed()
@@ -387,6 +399,8 @@ class LiveStreamMonitor:
                     self.logger.warning(f"Failed to write heartbeat file: {exc}")
 
     def _mark_check_succeeded(self) -> None:
+        # A clean poll re-arms the browser-check notification.
+        self._browser_check_notified = False
         with self._state_lock:
             self._last_check_success = True
 
@@ -603,6 +617,10 @@ class LiveStreamMonitor:
                 session=session,
                 stream_url=stream_url,
                 title=stream.title,
+                # Signed playback URLs expire within minutes; retries need a new one.
+                stream_url_resolver=lambda: self.api_client.get_stream_url(
+                    creator_oid, stream_key=stream_key
+                ),
             )
         except Exception as exc:
             self._handle_start_download_error(session.session_key, creator_name, exc)
@@ -612,9 +630,11 @@ class LiveStreamMonitor:
         session: DownloadSession,
         stream_url: str,
         title: str,
+        stream_url_resolver: Optional[Callable[[], str]] = None,
     ) -> None:
         active_downloader = StreamDownloader(
             creator_name=session.creator_name,
+            stream_url_resolver=stream_url_resolver,
             on_download_error=self._make_session_download_error_callback(
                 session.session_key
             ),
@@ -663,6 +683,14 @@ class LiveStreamMonitor:
             self._log_auth_error(
                 f"Auth error for {creator_name}: {exc}. "
                 "Please verify USER_OID and REFRESH_TOKEN in .env."
+            )
+            return
+
+        if isinstance(exc, RPlayBrowserCheckError):
+            self._cycle_key_fetch_auth_failed = True
+            self._log_browser_check(
+                f"Browser pass error for {creator_name}: {exc}. "
+                "Check the browser pass provider."
             )
             return
 
@@ -1066,6 +1094,14 @@ class LiveStreamMonitor:
             self.notifier.notify(Notification(NotificationKind.AUTH_FAILED))
         log = self.logger.debug if self._auth_error_notified else self.logger.error
         self._auth_error_notified = True
+        log(message)
+
+    def _log_browser_check(self, message: str) -> None:
+        """Notify and log once per blocked streak; repeats go to DEBUG."""
+        if not self._browser_check_notified:
+            self.notifier.notify(Notification(NotificationKind.BROWSER_CHECK))
+        log = self.logger.debug if self._browser_check_notified else self.logger.error
+        self._browser_check_notified = True
         log(message)
 
     def _handle_raw_download_failed(self, event: RawDownloadFailed) -> None:

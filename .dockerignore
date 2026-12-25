@@ -22,6 +22,7 @@ __pycache__/
 # Project specific
 archive/
 logs/
+runtime/
 docs/
 .agent/
 .claude/
