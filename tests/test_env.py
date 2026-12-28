@@ -269,3 +269,31 @@ class TestMinFreeDiskGbEnv:
         message = str(exc_info.value)
         assert "Invalid environment configuration" in message
         assert "MIN_FREE_DISK_GB" in message
+
+
+class TestContainerStateDbValidation:
+    def _require_container(self, monkeypatch):
+        monkeypatch.setenv("RECORDING_BACKEND", "container")
+        monkeypatch.setenv("RECORDER_IMAGE", "rplay-live-dl:local")
+        monkeypatch.setenv("RECORDER_ARCHIVE_SOURCE", "/archive")
+        monkeypatch.setenv("RECORDER_RUNTIME_SOURCE", "/runtime")
+        monkeypatch.setenv("RECORDER_STATE_SOURCE", "/state")
+
+    def test_default_relative_state_path_is_accepted(self, valid_env, monkeypatch):
+        self._require_container(monkeypatch)
+        config = load_env()
+        assert config.state_db_path == "state/rplay-live-dl.sqlite3"
+
+    @pytest.mark.parametrize("raw", [":memory:", "x.db", "/x.db"])
+    def test_unsafe_state_paths_rejected(self, valid_env, monkeypatch, raw):
+        self._require_container(monkeypatch)
+        monkeypatch.setenv("STATE_DB_PATH", raw)
+        with pytest.raises(ValueError) as exc_info:
+            load_env()
+        message = str(exc_info.value)
+        assert "STATE_DB_PATH" in message
+
+    def test_local_mode_still_allows_memory_db(self, valid_env, monkeypatch):
+        monkeypatch.setenv("STATE_DB_PATH", ":memory:")
+        config = load_env()
+        assert config.state_db_path == ":memory:"

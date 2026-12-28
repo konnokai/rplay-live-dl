@@ -4,12 +4,14 @@ import logging
 import os
 import signal
 import sys
+from pathlib import Path
 from typing import Optional
 
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
 from core.config import DEFAULT_CONFIG_PATH, validate_startup_config_path
+from core.container_recorder import ContainerRecordingBackend
 from core.disk_space import DiskSpaceMonitor
 from core.env import EnvConfig
 from core.live_stream_monitor import LiveStreamMonitor
@@ -41,6 +43,7 @@ class LiveStreamScheduler:
         api_client: RPlayAPI,
         version: str = "unknown",
         notifier: Optional[DiscordNotifier] = None,
+        recording_backend: Optional[ContainerRecordingBackend] = None,
     ) -> None:
         self.logger = logger
         self.env = env
@@ -58,6 +61,9 @@ class LiveStreamScheduler:
             merge_reserve_gb=self.env.merge_min_free_disk_gb,
             merge_space_multiplier=self.env.merge_space_multiplier,
             notifier=notifier,
+            recording_backend=recording_backend,
+            staging_dir=self.env.staging_dir,
+            state_dir=str(Path(self.env.state_db_path).parent),
         )
         self.scheduler = BlockingScheduler()
         self._stopped = False
@@ -124,6 +130,7 @@ def run_scheduler(
     version: str,
     api_client: RPlayAPI,
     notifier: Optional[DiscordNotifier] = None,
+    recording_backend: Optional[ContainerRecordingBackend] = None,
 ) -> None:
     global _scheduler
 
@@ -137,6 +144,7 @@ def run_scheduler(
         api_client=api_client,
         version=version,
         notifier=notifier,
+        recording_backend=recording_backend,
     )
     try:
         _scheduler.start()

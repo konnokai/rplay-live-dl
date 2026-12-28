@@ -58,15 +58,19 @@ class TestMergeTsFilesToMp4:
         ts_file = tmp_path / "#Creator 2026-03-06 it's live.ts"
         ts_file.write_bytes(b"ts")
         output_path = tmp_path / "final.mp4"
-        list_path = tmp_path / "merge-inputs.txt"
         captured = {}
 
         def fake_run(command):
             captured["command"] = command
+            captured["list_path"] = Path(command[7])
             captured["list_content"] = Path(command[7]).read_text(encoding="utf-8")
 
         merge_ts_files_to_mp4([ts_file], output_path, fake_run)
 
+        list_path = captured["list_path"]
+        assert list_path.parent == tmp_path
+        assert list_path.name.startswith(".merge-inputs-")
+        assert list_path.name.endswith(".txt")
         assert captured["command"] == [
             "ffmpeg",
             "-y",

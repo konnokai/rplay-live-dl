@@ -23,6 +23,7 @@ __pycache__/
 archive/
 logs/
 runtime/
+state/
 docs/
 .agent/
 .claude/

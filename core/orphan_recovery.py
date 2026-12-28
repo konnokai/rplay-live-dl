@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -30,6 +31,7 @@ from models.notification import Notification, NotificationKind
 
 __all__ = [
     "install_merge_output_without_overwrite",
+    "publish_staged_output",
     "recover_orphaned_sessions",
 ]
 
@@ -44,29 +46,45 @@ def recover_orphaned_sessions(
     reserve_gb: float = DEFAULT_MERGE_MIN_FREE_DISK_GB,
     space_multiplier: float = DEFAULT_MERGE_SPACE_MULTIPLIER,
     notifier: Optional[DiscordNotifier] = None,
+    staging_dir: str = "",
+    include_archive: bool = True,
+    skip_creators: Optional[set[str]] = None,
 ) -> None:
-    """
-    Merge every recoverable orphaned session under the archive directory.
-
-    Runs before the scheduler polls, so it cannot race a fresh recording.
-    A second concurrent instance on the same volume is unsupported.
-    """
+    """Merge recoverable orphaned sessions under archive and staging directories."""
     archive = Path.cwd() / StreamDownloader.ARCHIVE_DIR
     notifier = notifier or DiscordNotifier()
+    directories: List[Tuple[Path, Optional[Path]]] = []
+    if include_archive and archive.is_dir():
+        for directory in sorted(p for p in archive.iterdir() if p.is_dir()):
+            if skip_creators and directory.name in skip_creators:
+                continue
+            directories.append((directory, None))
+    if staging_dir.strip():
+        staging_root = Path(staging_dir.strip())
+        if staging_root.is_dir():
+            for directory in sorted(
+                staging_root.glob("*/rplay-live-dl/*")
+            ):
+                if not directory.is_dir():
+                    continue
+                if skip_creators and directory.name in skip_creators:
+                    continue
+                directories.append((directory, archive / directory.name))
 
     # Adoption runs first so a claimed part joins the grouping below. Only the
     # exact *.ts.part suffix qualifies: .part-FragN and .ytdl may be torn
     # mid-write.
-    for part_file in sorted(archive.glob("*/*.ts.part")):
-        _adopt_orphaned_part(logger, part_file)
-
     sessions: Dict[Tuple[Path, str], List[Path]] = {}
-    for ts_file in sorted(archive.glob("*/*.ts")):
-        match = _SESSION_PREFIX_RE.match(ts_file.name)
-        if match is None:
-            continue
-        sessions.setdefault((ts_file.parent, match.group(0)), []).append(ts_file)
+    for output_dir, _final_dir in directories:
+        for part_file in sorted(output_dir.glob("*.ts.part")):
+            _adopt_orphaned_part(logger, part_file)
+        for ts_file in sorted(output_dir.glob("*.ts")):
+            match = _SESSION_PREFIX_RE.match(ts_file.name)
+            if match is None:
+                continue
+            sessions.setdefault((output_dir, match.group(0)), []).append(ts_file)
 
+    final_dirs = {directory: final_dir for directory, final_dir in directories}
     for (output_dir, session_prefix), ts_files in sorted(sessions.items()):
         _recover_one_session(
             logger,
@@ -76,6 +94,7 @@ def recover_orphaned_sessions(
             reserve_gb=reserve_gb,
             space_multiplier=space_multiplier,
             notifier=notifier,
+            final_dir=final_dirs.get(output_dir),
         )
 
 
@@ -114,6 +133,7 @@ def _recover_one_session(
     reserve_gb: float,
     space_multiplier: float,
     notifier: DiscordNotifier,
+    final_dir: Optional[Path] = None,
 ) -> None:
     """Merge one session's raw .ts files, deleting them only once the mp4 is proven."""
     session_id = session_prefix.rstrip("_")
@@ -169,9 +189,17 @@ def _recover_one_session(
         # Same suffix policy as a live merge: a stop and restart mid-stream
         # yields two sessions with identical titles. The name is reserved at
         # install time because the merge can run for hours.
-        output_path = install_merge_output_without_overwrite(
-            logger, temp_path, output_dir / f"{final_stem}.mp4"
-        )
+        if final_dir is not None:
+            output_path = publish_staged_output(
+                logger,
+                temp_path,
+                final_dir / f"{final_stem}.mp4",
+                reserve_bytes=int(reserve_gb * 1024**3),
+            )
+        else:
+            output_path = install_merge_output_without_overwrite(
+                logger, temp_path, output_dir / f"{final_stem}.mp4"
+            )
     except Exception as exc:
         detail = STARTUP_RECOVERY_DETAIL
         if isinstance(exc, InsufficientMergeSpaceError):
@@ -273,6 +301,48 @@ def install_merge_output_without_overwrite(
 
         _discard_partial_output(logger, temp_path)
         return candidate
+
+
+def publish_staged_output(
+    logger: logging.Logger,
+    staged_path: Path,
+    base_path: Path,
+    *,
+    reserve_bytes: int = 0,
+) -> Path:
+    """Move a completed staged MP4 into archive without exposing a partial file.
+
+    The archive side is copied under a short hidden name on the archive
+    filesystem first; the visible filename is then installed atomically via
+    hardlink (or exclusive copy) by install_merge_output_without_overwrite.
+    """
+    archive_dir = base_path.parent
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    staged_size = staged_path.stat().st_size
+    free_bytes = shutil.disk_usage(archive_dir).free
+    if free_bytes < staged_size + reserve_bytes:
+        raise InsufficientMergeSpaceError(
+            "Not enough free space in archive for merge output"
+        )
+    incoming = archive_dir / f".rplay-{uuid.uuid4().hex}.incoming"
+    try:
+        _copy_without_overwrite(logger, staged_path, incoming)
+        output_path = install_merge_output_without_overwrite(
+            logger, incoming, base_path
+        )
+    except BaseException:
+        try:
+            incoming.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    try:
+        staged_path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning(
+            f"Merged, but could not remove staged file {staged_path.name}: {exc}"
+        )
+    return output_path
 
 
 def _copy_without_overwrite(

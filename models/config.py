@@ -11,6 +11,10 @@ class AppConfig(BaseModel):
         default_factory=list,
         description="Configured creators to monitor",
     )
+    live_webhook_urls: list[str] = Field(
+        default_factory=list,
+        description="Discord webhooks that receive only live/offline notifications",
+    )
 
     @field_validator("api_base_url")
     @classmethod

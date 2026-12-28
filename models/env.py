@@ -1,6 +1,7 @@
 """Environment settings model for rplay-live-dl."""
 
 import re
+from pathlib import PurePosixPath
 
 from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -8,6 +9,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from core.constants import (
     DEFAULT_BROWSER_PASS_FILE,
     DEFAULT_DISK_CRITICAL_GB,
+    DEFAULT_DOCKER_SOCKET_PATH,
+    DEFAULT_RECORDING_BACKEND,
+    DEFAULT_STATE_DB_PATH,
     DEFAULT_DISK_RECOVERY_MARGIN_GB,
     DEFAULT_DISK_REMINDER_SECONDS,
     DEFAULT_DISK_WARNING_GB,
@@ -62,6 +66,24 @@ class EnvConfig(BaseSettings):
         default=DEFAULT_BROWSER_PASS_FILE,
         description="File with the short-lived RPlay x-browser-pass value",
     )
+    state_db_path: str = Field(
+        default=DEFAULT_STATE_DB_PATH,
+        description="SQLite file for notification outbox, history, and dedup state",
+    )
+    recording_backend: str = Field(
+        default=DEFAULT_RECORDING_BACKEND,
+        description="local records in this process; container spawns a recorder container per stream",
+    )
+    recorder_image: str = Field(default="")
+    recorder_archive_source: str = Field(default="")
+    recorder_runtime_source: str = Field(default="")
+    recorder_state_source: str = Field(default="")
+    recorder_staging_source: str = Field(default="")
+    staging_dir: str = Field(
+        default="",
+        description="Temp directory inside the container for raw fragments before merge; empty uses archive",
+    )
+    docker_socket_path: str = Field(default=DEFAULT_DOCKER_SOCKET_PATH)
     interval: int = Field(
         default=DEFAULT_INTERVAL,
         description="Check interval in seconds",
@@ -153,6 +175,47 @@ class EnvConfig(BaseSettings):
     def validate_disk_thresholds(self):
         if self.disk_critical_gb >= self.disk_warning_gb:
             raise ValueError("DISK_CRITICAL_GB must be less than DISK_WARNING_GB")
+        return self
+
+    @field_validator("recording_backend")
+    @classmethod
+    def validate_recording_backend(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"local", "container"}:
+            raise ValueError("RECORDING_BACKEND must be local or container")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_recorder_container_settings(self):
+        if self.recording_backend == "container":
+            missing = [
+                env_name
+                for env_name, value in (
+                    ("RECORDER_IMAGE", self.recorder_image),
+                    ("RECORDER_ARCHIVE_SOURCE", self.recorder_archive_source),
+                    ("RECORDER_RUNTIME_SOURCE", self.recorder_runtime_source),
+                    ("RECORDER_STATE_SOURCE", self.recorder_state_source),
+                )
+                if not value.strip()
+            ]
+            if missing:
+                raise ValueError(
+                    "Missing container recording setting(s): " + ", ".join(missing)
+                )
+            if self.staging_dir.strip() and not self.recorder_staging_source.strip():
+                raise ValueError(
+                    "RECORDER_STAGING_SOURCE is required when STAGING_DIR is set"
+                )
+            state_db = self.state_db_path.strip()
+            if state_db == ":memory:":
+                raise ValueError("STATE_DB_PATH cannot be :memory: in container mode")
+            state_path = PurePosixPath(state_db)
+            if not state_path.is_absolute():
+                state_path = PurePosixPath("/app") / state_path
+            if str(state_path.parent) in {"/", "/app"}:
+                raise ValueError(
+                    "STATE_DB_PATH must be inside a subdirectory in container mode"
+                )
         return self
 
     model_config = SettingsConfigDict(

@@ -75,6 +75,9 @@ class TestLiveStreamSchedulerInit:
             merge_reserve_gb=1.0,
             merge_space_multiplier=1.1,
             notifier=None,
+            recording_backend=None,
+            staging_dir="",
+            state_dir="state",
         )
         assert scheduler.monitor is mock_monitor_class.return_value
 
@@ -370,6 +373,7 @@ class TestRunScheduler:
             api_client=ANY,
             version="2.0.0",
             notifier=None,
+            recording_backend=None,
         )
         mock_instance.start.assert_called_once()
 
