@@ -1,5 +1,10 @@
 apiBaseUrl: https://api.rplay.live
 
+# Optional: Discord webhooks that receive only live/offline notifications.
+# Empty or missing falls back to DISCORD_WEBHOOK_URL for everything.
+liveWebhookUrls:
+    - "https://discord.com/api/webhooks/123456789012345678/example-token"
+
 creators:
     - name: "Example Creator 1"
       id: "creator_oid_1"

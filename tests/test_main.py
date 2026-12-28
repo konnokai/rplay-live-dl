@@ -15,6 +15,7 @@ def _patch_main_startup(monkeypatch, *, api_side_effect=None, calls=None):
     """Patch main() deps; optionally record call order in ``calls``."""
     monkeypatch.setenv("REFRESH_TOKEN", "test-token")
     monkeypatch.setenv("USER_OID", "test-oid")
+    monkeypatch.setenv("STATE_DB_PATH", ":memory:")
     monkeypatch.setattr("main.load_dotenv", lambda: None)
     monkeypatch.setattr(
         EnvConfig,
@@ -109,6 +110,23 @@ def test_warns_about_each_kind_of_leftover(tmp_path, monkeypatch, caplog):
     assert any("4 file(s)" in record.getMessage() for record in caplog.records)
 
 
+def test_warns_skips_creators_with_active_containers(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    for creator in ("Active", "Idle"):
+        directory = tmp_path / "archive" / creator
+        directory.mkdir(parents=True)
+        (directory / "20260727_020000_#record.ts").write_bytes(b"active")
+
+    caplog.set_level(logging.WARNING)
+    _warn_about_orphaned_downloads(
+        logging.getLogger("test_main"), skip_creators={"Active"}
+    )
+
+    assert any("1 file(s)" in record.getMessage() for record in caplog.records)
+    assert "Active" not in caplog.text
+    assert "Idle" in caplog.text
+
+
 def test_silent_when_archive_is_clean(tmp_path, monkeypatch, caplog):
     """Test startup does not warn when only completed files remain."""
     monkeypatch.chdir(tmp_path)
@@ -193,6 +211,34 @@ def test_main_success_order(monkeypatch):
     api.close.assert_called_once_with()
 
 
+def test_main_container_mode_skips_archive_recovery_and_lists_leftovers(
+    monkeypatch, tmp_path
+):
+    monkeypatch.chdir(tmp_path)
+    _patch_main_startup(monkeypatch)
+    monkeypatch.setenv("STATE_DB_PATH", "state/rplay-live-dl.sqlite3")
+    monkeypatch.setenv("RECORDING_BACKEND", "container")
+    monkeypatch.setenv("RECORDER_IMAGE", "rplay-live-dl:local")
+    monkeypatch.setenv("RECORDER_ARCHIVE_SOURCE", "/archive")
+    monkeypatch.setenv("RECORDER_RUNTIME_SOURCE", "/runtime")
+    monkeypatch.setenv("RECORDER_STATE_SOURCE", "/state")
+    backend = MagicMock()
+    backend.active_creator_names.return_value = {"Creator"}
+    monkeypatch.setattr(
+        "main.ContainerRecordingBackend", MagicMock(return_value=backend)
+    )
+    warn = MagicMock()
+    monkeypatch.setattr("main._warn_about_orphaned_downloads", warn)
+    recover = MagicMock()
+    monkeypatch.setattr("main.recover_orphaned_sessions", recover)
+
+    main()
+
+    assert recover.call_args.kwargs["include_archive"] is False
+    assert recover.call_args.kwargs["skip_creators"] == {"Creator"}
+    warn.assert_called_once()
+
+
 def test_main_passes_open_validated_client_to_scheduler(monkeypatch):
     api, scheduler = _patch_main_startup(monkeypatch)
     monkeypatch.setenv("REFRESH_TOKEN", "test-refresh")
@@ -235,7 +281,7 @@ def test_main_auth_failure_exits_once_and_never_starts_scheduler(monkeypatch):
 def test_startup_auth_notification_is_queued_and_closed_on_exit(monkeypatch):
     _patch_main_startup(monkeypatch, api_side_effect=RPlayAuthError("rejected"))
     notifier = MagicMock()
-    monkeypatch.setattr("main.DiscordNotifier", MagicMock(return_value=notifier))
+    monkeypatch.setattr("main.DiscordNotifierRouter", MagicMock(return_value=notifier))
     with pytest.raises(SystemExit):
         main()
     assert notifier.notify.call_args.args[0].kind == "auth_failed"

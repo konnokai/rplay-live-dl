@@ -314,6 +314,15 @@ Environment variables:
 | `REFRESH_TOKEN` | yes | none | non-empty | Acquires and renews access JWTs |
 | `TOKEN_REFRESH_LEEWAY_SECONDS` | no | `300` | non-negative integer | Renew before key2 when JWT has fewer seconds remaining; `0` renews only when expired |
 | `BROWSER_PASS_FILE` | no | `/run/rplay/browser-pass` | file path | Short-lived `x-browser-pass` value for RPlay's browser check; missing or expired falls back to the browser-check error |
+| `STATE_DB_PATH` | no | `state/rplay-live-dl.sqlite3` | file path | SQLite file for the notification outbox, delivery history, and dedup timestamps |
+| `RECORDING_BACKEND` | no | `local` | `local` or `container` | Record inside the main container or start one recorder container per stream |
+| `RECORDER_IMAGE` | container mode | empty | non-empty image name | Image used for recorder containers |
+| `RECORDER_ARCHIVE_SOURCE` | container mode | empty | host path | Host archive path mounted to `/app/archive` in recorder containers |
+| `RECORDER_RUNTIME_SOURCE` | container mode | empty | host path | Host runtime path mounted read-only to `/run/rplay` |
+| `RECORDER_STATE_SOURCE` | container mode | empty | host path | Host state path mounted at the container directory containing `STATE_DB_PATH` (default `/app/state`) |
+| `STAGING_DIR` | no | empty | container path | Raw fragments and merge temp go under `<date>/rplay-live-dl/<creator>/` here; final MP4 moves to archive after merge |
+| `RECORDER_STAGING_SOURCE` | when `STAGING_DIR` set in container mode | empty | host path | Host staging path mounted at `STAGING_DIR` (default `/app/livetemp`) in recorder containers |
+| `DOCKER_SOCKET_PATH` | no | `/var/run/docker.sock` | socket path | Docker socket mounted in the main container for container mode |
 | `INTERVAL` | no | `60` | integer `10`-`3600` | Poll interval in seconds |
 | `MIN_FREE_DISK_GB` | no | `5` | non-negative number; `0` disables the guard; invalid/negative values abort startup | Skip starting a new recording when free space on the output volume is below this many GiB |
 | `LOG_LEVEL` | no | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`; invalid values abort startup with a non-zero exit | Console and file log verbosity |
@@ -344,6 +353,12 @@ Copy `config.yaml.example` to `config/config.yaml` and edit it like this:
 # Optional. If missing, the app uses the default below without modifying this file.
 apiBaseUrl: https://api.rplay.live
 
+# Optional: Discord webhooks that receive only live/offline notifications.
+# Empty or missing falls back to DISCORD_WEBHOOK_URL for everything.
+liveWebhookUrls:
+    - "https://discord.com/api/webhooks/123456789012345678/example-token-a"
+    - "https://discord.com/api/webhooks/123456789012345679/example-token-b"
+
 creators:
     - name: "Creator Nickname 1"
       id: "Creator OID 1"
@@ -359,11 +374,12 @@ Configuration keys:
 | `creators` | no | empty list | YAML list | Creators to monitor |
 | `creators[].name` | yes | none | non-empty, max `100` characters | Display name used in logs, folder names, and final filenames |
 | `creators[].id` | yes | none | non-empty | Creator OID from the RPlay profile/network requests |
+| `liveWebhookUrls` | no | empty list | YAML list of Discord incoming webhook URLs; invalid entries are skipped | Webhooks that receive only `live`/`offline`; empty falls back to `DISCORD_WEBHOOK_URL` |
 
 Notes:
 
 - if `apiBaseUrl` is missing, the app uses the default in memory and leaves `config/config.yaml` untouched
-- the monitor re-reads `config/config.yaml` on every poll, so updating `apiBaseUrl` in a running Docker deployment does not require a container restart
+- the monitor re-reads `config/config.yaml` on every poll, so updating `apiBaseUrl`, `liveWebhookUrls`, or creators in a running Docker deployment does not require a container restart
 - an invalid `apiBaseUrl` is treated as a config error and the current poll is skipped until the file is fixed
 - you can temporarily leave `creators: []` while validating a deployment
 
@@ -396,11 +412,25 @@ require container recreation.
 ### Discord notifications
 
 Set `DISCORD_WEBHOOK_URL` in your local `.env` to a Discord **incoming webhook**
-URL, then recreate the container (`docker compose up -d --force-recreate`).
-Leave it empty to disable notifications. Keep this URL private: it authorizes
-message sending. Never commit it or paste it into logs. Only HTTPS Discord webhook
-URLs are accepted (`discord.com`, `discordapp.com`, and their `canary.`/`ptb.`
-hosts); URL query parameters (including thread targets) are not supported.
+URL for alerts, then recreate the container (`docker compose up -d --force-recreate`).
+Leave it empty to disable alert notifications. To send `live` and `offline` to
+one or more separate channels, add them under `liveWebhookUrls` in
+`config/config.yaml`:
+
+```yaml
+liveWebhookUrls:
+    - "https://discord.com/api/webhooks/123/webhook-token-a"
+    - "https://discord.com/api/webhooks/456/webhook-token-b"
+```
+
+Every listed webhook receives its own copy of `live`/`offline`, and other
+selected events stay on `DISCORD_WEBHOOK_URL`. Change `liveWebhookUrls` freely;
+the monitor reloads it each poll. When the list is empty or missing, live/offline
+stay on `DISCORD_WEBHOOK_URL` as before. Keep these URLs private: they authorize
+message sending. Never commit them or paste them into logs. Only HTTPS Discord
+webhook URLs are accepted (`discord.com`, `discordapp.com`, and their
+`canary.`/`ptb.` hosts); URL query parameters (including thread targets) are not
+supported.
 
 `DISCORD_WEBHOOK_EVENTS` is a comma-separated selection (all events below by
 default); an empty value disables all events. Each notification is one English
@@ -458,11 +488,11 @@ set, so it does not hide the cards.
 | Event | Trigger |
 | --- | --- |
 | `live` | A monitored RPlay stream is first observed, including already-live streams at startup; not proof recording started |
-| `offline` | A previously observed RPlay stream is absent from two successful status polls, or is replaced by a new stream start time; not proof recording/merge completed |
+| `offline` | A previously observed RPlay stream stays absent for the 3-minute offline debounce (rechecked on a successful poll), or is replaced by a new stream start time; not proof recording/merge completed |
 | `blocked` | Download access is denied under the existing 403/404 retry policy; possibly paid/private, not a confirmed paid classification |
 | `auth_failed` | Startup or runtime RPlay credentials are rejected |
-| `browser_check` | RPlay answers the playback-URL request with its browser check (`x-browser-check: required`); sent once per blocked streak, automatic detection cannot work while it lasts |
-| `download_failed` | Repeated raw download failures enter the existing retry cooldown |
+| `browser_check` | RPlay answers with its browser check (`x-browser-check: required`) because the browser pass is missing or expired; sent once per blocked streak, automatic detection resumes when the pass provider updates the file |
+| `download_failed` | Repeated raw download failures enter the existing retry cooldown, a recorder container crashes, or 3 consecutive recorder containers end without fragments |
 | `merge_failed` | Normal merge or startup recovery fails, including insufficient merge space; raw inputs retained |
 | `merge_completed` | Normal merge or startup recovery installs a validated, nonempty MP4; includes its filename |
 | `disk_warning` | Archive space enters warning level, de-escalates from critical, or reminder is due |
@@ -481,27 +511,47 @@ DISCORD_WEBHOOK_EVENTS=disk_warning,disk_critical
 
 Live detection is deduplicated by creator and stream start time, independent of
 title changes. Ended-stream notices retain the last observed title and identity.
-An API failure does not count as an offline poll; removing a creator from the
-monitor list does not send an ended notice. Detection is polling-based, not an
-exact end timestamp. A new start time closes the prior stream before its new
-live notice. This changes notifications only, not the recording shutdown policy.
+A missing stream starts a 3-minute offline debounce like the Twitch detector in
+DiscordStreamNotifyBot: if the stream returns before the debounce expires, no
+`offline` is sent and no new `live` notice is sent (even if the stream start time
+changed); only when the stream is still absent after the debounce is `offline`
+sent once, and the live dedup key is released for the next session. An API
+failure does not count as an offline poll; removing a creator from the monitor
+list does not send an ended notice. Detection is polling-based, not an exact end
+timestamp. A new start time while the stream never went missing closes the prior
+stream before its new live notice. This changes notifications only, not the
+recording shutdown policy.
 If you already set `DISCORD_WEBHOOK_EVENTS`, add `offline` to enable ended notices
 and recreate the container; existing environment files are not edited automatically.
-Other errors are deduplicated when queued (one hour per event/key);
-disk reminders follow `DISK_REMINDER_SECONDS` instead. All state is in memory and
-resets on restart. Startup can therefore notify again about ongoing streams.
+Other errors are deduplicated per event/key for one hour; live and ended notices
+are keyed by creator and stream start time for seven days, and disk reminders
+follow `DISK_REMINDER_SECONDS` instead. With `STATE_DB_PATH`, dedup timestamps are
+stored in SQLite and survive restarts, so an ongoing stream does not notify again
+just because the container restarted.
 
-Delivery uses one background worker and a bounded 100-message queue, never HTTP
-on the recording thread. HTTP 429 waits for Discord's retry delay; connection
-errors and HTTP 5xx have at most three attempts total. HTTP 401/403/404 disables
-the webhook until restart. Other rejected messages are not retried. Update an
-invalid URL in `.env` and recreate the container. Queue overflow, delivery failure,
-and shutdown drops are logged without the webhook URL or response body.
+Delivery uses one background worker per webhook and a bounded 100-message
+pending outbox, never HTTP on the recording thread. The outbox, delivery status,
+attempts, next retry time, and timestamps are persisted in SQLite; on startup
+any pending rows are sent before new ones. A pending or recently sent row
+blocks duplicates; a failed row does not. HTTP 429 waits for Discord's retry
+delay; connection errors, HTTP 5xx, and exhausted retries stay pending and are
+retried later with exponential backoff from 60 seconds up to one hour. Pending
+rows older than 24 hours are marked failed as expired instead of sending stale
+notices. HTTP 401/403/404 disables that webhook and leaves its pending rows in
+SQLite so they are retried after updating the URL in `.env` and recreating the
+container. Other rejected messages are marked failed and not retried. If a
+SQLite write fails during runtime, the notifier falls back to the in-memory
+queue instead of dropping the event. Queue overflow and delivery failures are
+logged without the webhook URL or response body.
 
-Notifications are best-effort, not durable: queue overflow or shutdown after the
-five-second drain deadline can lose messages, and a network timeout can produce
-a duplicate on retry. Failure details remain in local logs; messages include safe
-operator guidance instead of raw upstream errors, credentials, or stream URLs.
+Notifications are at-least-once, not exactly-once: queue overflow still drops
+new messages, and a network timeout after Discord accepted a message may
+duplicate it on retry. Delivered rows are retried for the SQLite status update
+without resending if recording `sent` fails. Pending rows are not lost on
+shutdown; if the five-second drain deadline is reached they stay in SQLite for
+the next start. History rows are kept in SQLite; failure details remain in
+local logs, and messages include safe operator guidance instead of raw upstream
+errors, credentials, or stream URLs.
 
 #### Preview notification cards
 
@@ -636,6 +686,10 @@ The bundled `docker-compose.yaml` reads `./.env` via `env_file`, and mounts:
 - `./config` → `/app/config`
 - `./archive` → `/app/archive`
 - `./logs` → `/app/logs`
+- `./state` → `/app/state` (SQLite notification outbox, history, and dedup state; keep this on a persistent local volume)
+
+If you run an older compose file without the `./state` mount, the SQLite file
+stays inside the container and is lost when the container is recreated.
 
 #### Docker directly
 
@@ -645,8 +699,70 @@ docker run -d \
   -v $(pwd)/config:/app/config \
   -v $(pwd)/archive:/app/archive \
   -v $(pwd)/logs:/app/logs \
+  -v $(pwd)/state:/app/state \
   paverz/rplay-live-dl:latest
 ```
+
+#### Container recording backend
+
+By default (`RECORDING_BACKEND=local`) recording runs inside the main container,
+so recreating that container stops the current recording (it merges what it has
+first). Set `RECORDING_BACKEND=container` to make the main container only detect
+live streams and start a new recorder container per stream. Recreating the main
+container then no longer interrupts an active recording; the recorder container
+keeps running and merges its own MP4.
+
+Container mode needs:
+
+- `/var/run/docker.sock` mounted into the main container (`DOCKER_SOCKET_PATH`).
+  This is equivalent to root on the host; only use it on a trusted machine.
+- `RECORDER_IMAGE` set to an image present on the host (for example
+  `rplay-live-dl:local`).
+- Host paths for the three shared mounts:
+  - `RECORDER_ARCHIVE_SOURCE` → `/app/archive`
+  - `RECORDER_RUNTIME_SOURCE` → `/run/rplay:ro` (browser pass)
+  - `RECORDER_STATE_SOURCE` → container directory containing `STATE_DB_PATH`
+    (default `/app/state`) for SQLite state and recorder markers
+  - `RECORDER_STAGING_SOURCE` → configured `STAGING_DIR` (default
+    `/app/livetemp`); raw `.ts.part`/`.ts` and merge temp live under
+    `<date>/rplay-live-dl/<creator>/` and only the completed MP4 is installed
+    atomically into archive
+
+Example compose override:
+
+```yaml
+services:
+  rplay-live-dl:
+    environment:
+      RECORDING_BACKEND: container
+      RECORDER_IMAGE: rplay-live-dl:local
+      RECORDER_ARCHIVE_SOURCE: /mnt/data/UNARCHIVED/rplay
+      RECORDER_RUNTIME_SOURCE: /root/webServices/rplay-live-dl/runtime
+      RECORDER_STATE_SOURCE: /root/webServices/rplay-live-dl/state
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+```
+
+Recorder containers are labelled `rplay.recording=1` with `rplay.creator_name`,
+`rplay.stream_key`, and per-container `rplay.instance_id`; the main container
+reuses an already running recorder for the same creator after a restart and
+removes exited recorder containers. `live`/`offline` notifications stay in the
+main container; recorder containers write `merge_completed`, `merge_failed`,
+`download_failed`, `blocked`, and auth alerts to the shared SQLite outbox, and
+the main container delivers them (if the database is unavailable, the recorder
+sends directly instead). On SIGTERM a recorder stops ffmpeg and finishes its
+merge within the container stop timeout.
+
+Every monitor poll also checks ended recorder containers, even when no creator
+is live: crashed or unexpectedly terminated recorders send `download_failed`,
+and 3 consecutive containers without fragments send one `download_failed`.
+
+At startup, main-container orphan recovery scans `STAGING_DIR` in container mode
+and skips creators with a running recorder container; it does not scan archive,
+so a still-running recorder's raw files are never touched. Leftover archive
+files are only listed in the log for manual recovery, skipping creators with a
+running recorder container. Without `STAGING_DIR`, failed recorder merges also
+leave their raw fragments under `archive/<creator>/` and need manual recovery.
 
 #### Docker healthcheck
 

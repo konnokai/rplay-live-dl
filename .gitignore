@@ -10,6 +10,7 @@ config/config.yaml
 archive/
 logs/
 runtime/
+state/
 .worktrees/
 poetry.toml
 pyrightconfig.json

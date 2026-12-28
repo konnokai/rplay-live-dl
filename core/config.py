@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from core.constants import DEFAULT_RPLAY_API_BASE_URL
 from core.logger import setup_logger
 from models.config import AppConfig, CreatorProfile
+from models.env import DISCORD_WEBHOOK_URL_PATTERN
 
 __all__ = [
     "ConfigError",
@@ -86,10 +87,15 @@ def read_app_config(config_path: str) -> AppConfig:
 
             api_base_url = _resolve_api_base_url(data)
             creators = _parse_creators(data)
+            live_webhook_urls = _parse_live_webhooks(data)
             if "creators" not in data:
                 _get_logger().warning("No 'creators' key found in configuration")
 
-            config = AppConfig(api_base_url=api_base_url, creators=creators)
+            config = AppConfig(
+                api_base_url=api_base_url,
+                creators=creators,
+                live_webhook_urls=live_webhook_urls,
+            )
             _get_logger().debug(f"Loaded {len(creators)} creator(s) from configuration")
             return config
 
@@ -122,6 +128,32 @@ def _resolve_api_base_url(yaml_data: Dict[str, Any]) -> str:
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ConfigError(f"Invalid apiBaseUrl: {raw_value}")
     return api_base_url
+
+
+def _parse_live_webhooks(yaml_data: Dict[str, Any]) -> List[str]:
+    raw = yaml_data.get("liveWebhookUrls", [])
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        _get_logger().warning("'liveWebhookUrls' key must contain a list")
+        return []
+    urls: List[str] = []
+    for index, item in enumerate(raw):
+        if item is None:
+            continue
+        url = str(item).strip().rstrip("/")
+        if not url:
+            continue
+        if not DISCORD_WEBHOOK_URL_PATTERN.fullmatch(url):
+            # 不記下原始 URL，裡面有 webhook token。
+            _get_logger().warning(
+                f"Skipping invalid liveWebhookUrls entry at index {index}: "
+                "not a Discord webhook URL"
+            )
+            continue
+        if url not in urls:
+            urls.append(url)
+    return urls
 
 
 def _parse_creators(yaml_data: Dict[str, Any]) -> List[CreatorProfile]:

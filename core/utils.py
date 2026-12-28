@@ -1,6 +1,7 @@
 """Shared helpers for rplay-live-dl."""
 
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Callable, List, Mapping, Optional
 
@@ -117,7 +118,7 @@ def merge_ts_files_to_mp4(
     Callers own the free-space preflight, collision policy, and validation of
     the result.
     """
-    list_path = ts_files[0].parent / "merge-inputs.txt"
+    list_path = ts_files[0].parent / f".merge-inputs-{uuid.uuid4().hex}.txt"
     list_content = "\n".join(
         _format_ffconcat_input_path(ts_file) for ts_file in ts_files
     )

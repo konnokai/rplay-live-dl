@@ -2,6 +2,7 @@
 
 import shutil
 import subprocess
+import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,7 +47,11 @@ from .downloader import StreamDownloader
 from .health import touch_heartbeat
 from .logger import bind, clip, setup_logger
 from .notifications import INSUFFICIENT_SPACE_DETAIL, DiscordNotifier
-from .orphan_recovery import install_merge_output_without_overwrite
+from .orphan_recovery import (
+    install_merge_output_without_overwrite,
+    publish_staged_output,
+)
+from .recorder_state import clear_marker
 from .recording_metadata import recording_metadata, utc_timestamp
 from .rplay import (
     RPlayAPI,
@@ -66,6 +71,9 @@ __all__ = [
     "LiveStreamMonitor",
 ]
 
+# 同一場直播（creator + 開播時間）重開容器後仍要記得已通知過。
+STREAM_NOTIFICATION_COOLDOWN_SECONDS = 7 * 24 * 60 * 60
+
 
 @dataclass(frozen=True)
 class _PollRequested:
@@ -79,7 +87,7 @@ class _PollRequested:
 class _ObservedStream:
     notice: Notification
     live_notified: bool = False
-    missing_polls: int = 0
+    offline_since: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -132,7 +140,8 @@ class LiveStreamMonitor:
     DOWNLOAD_RETRY_IMMEDIATE_BUDGET = 1
     DOWNLOAD_RETRY_COOLDOWN_BASE_SECONDS = 30.0
     DOWNLOAD_RETRY_COOLDOWN_MAX_SECONDS = 300.0
-    OFFLINE_CONFIRMATION_POLLS = 2
+    # 比照直播小幫手的 Twitch 關台去抖動：短暫漏報不送下播，也不重送開播。
+    OFFLINE_DEBOUNCE_SECONDS = 180.0
     TERMINAL_SESSION_STATES = {
         SessionState.BLOCKED,
         SessionState.DONE,
@@ -149,9 +158,15 @@ class LiveStreamMonitor:
         merge_reserve_gb: float = DEFAULT_MERGE_MIN_FREE_DISK_GB,
         merge_space_multiplier: float = DEFAULT_MERGE_SPACE_MULTIPLIER,
         notifier: Optional[DiscordNotifier] = None,
+        recording_backend: Optional[object] = None,
+        staging_dir: str = "",
+        state_dir: str = "",
     ) -> None:
         """min_free_disk_gb of 0 disables the disk check."""
         self.api_client = api_client
+        self.recording_backend = recording_backend
+        self.staging_dir = staging_dir.strip()
+        self.state_dir = state_dir.strip()
         self.config_path = config_path
         self.merge_timeout_seconds = merge_timeout_seconds
         self.min_free_disk_gb = min_free_disk_gb
@@ -199,6 +214,8 @@ class LiveStreamMonitor:
         self._last_status: Dict[str, int] = {"active_downloads": 0, "monitored_live": 0}
         self._auth_error_notified = False
         self._browser_check_notified = False
+        self._notification_run_id = uuid.uuid4().hex
+        self._first_disk_check = True
         # Per cycle only, no TTL: key2 is user-scoped, not creator-scoped.
         self._cycle_stream_key: Optional[str] = None
         self._cycle_key_fetch_auth_failed = False
@@ -328,12 +345,28 @@ class LiveStreamMonitor:
         )
         return False
 
+    def _poll_recording_backend(self) -> None:
+        backend = self.recording_backend
+        if backend is None:
+            return
+        poll = getattr(backend, "poll_containers", None)
+        if not callable(poll):
+            return
+        try:
+            poll()
+        except Exception as exc:
+            self.logger.warning(f"Could not check recorder containers: {exc}")
+
     def _run_poll_cycle(self) -> None:
+        self._poll_recording_backend()
         alert = self.disk_monitor.check(
             Path.cwd() / StreamDownloader.ARCHIVE_DIR, self.logger
         )
+        first_disk_check = self._first_disk_check
+        self._first_disk_check = False
         if alert is not None and alert.level != "recovered":
-            # Reminder cadence is owned by DiskSpaceMonitor, so no cooldown here.
+            # 只有啟動後第一次檢查用 SQLite 去重，避免重開容器重送同一則；
+            # 之後的提醒和恢復後再警報照 DiskSpaceMonitor 的節奏，不再冷卻。
             self.notifier.notify(
                 Notification(
                     kind=NotificationKind(f"disk_{alert.level}"),
@@ -341,7 +374,10 @@ class LiveStreamMonitor:
                     warning_bytes=self.disk_monitor.warning,
                     critical_bytes=self.disk_monitor.critical,
                 ),
-                cooldown=0,
+                key="disk",
+                cooldown=(
+                    self.disk_monitor.reminder_seconds if first_disk_check else 0
+                ),
             )
         # Unconditional: never carry key2 across poll cycles (incl. A3 retry polls).
         self._cycle_stream_key = None
@@ -408,7 +444,26 @@ class LiveStreamMonitor:
         with self._state_lock:
             self._last_check_success = False
 
+    @staticmethod
+    def _stream_notification_key(notice: Notification) -> str:
+        return f"{notice.creator_oid}:{notice.started_at}"
+
+    def _forget_live_dedup(self, notice: Notification) -> None:
+        forget = getattr(self.notifier, "forget_dedup", None)
+        if callable(forget):
+            forget(NotificationKind.LIVE, self._stream_notification_key(notice))
+
+    def _clear_stream_marker(self, notice: Notification, kind: str) -> None:
+        if not self.state_dir:
+            return
+        clear_marker(
+            self.state_dir,
+            kind,
+            f"{notice.creator_oid}:{notice.started_at}",
+        )
+
     def _process_live_streams(self, live_streams: List[LiveStream]) -> int:
+        now = monotonic()
         self._observed_streams = {
             creator: state
             for creator, state in self._observed_streams.items()
@@ -436,17 +491,35 @@ class LiveStreamMonitor:
                 started_at=utc_timestamp(stream.stream_start_time),
             )
             state = self._observed_streams.get(stream.creator_oid)
-            if state is None or state.notice.started_at != notice.started_at:
-                if state is not None:
-                    self._notify_stream_ended(state)
+            resumed_before_confirmation = (
+                state is not None
+                and state.offline_since is not None
+                and now - state.offline_since < self.OFFLINE_DEBOUNCE_SECONDS
+            )
+            if state is None:
                 state = _ObservedStream(notice)
                 self._observed_streams[stream.creator_oid] = state
+            elif state.notice.started_at != notice.started_at:
+                if resumed_before_confirmation:
+                    # 下播還沒確認前就回來：不補送舊場次下播，也不重送新場次開播。
+                    state = _ObservedStream(notice, live_notified=True)
+                    self._observed_streams[stream.creator_oid] = state
+                else:
+                    self._notify_stream_ended(state)
+                    self._forget_live_dedup(state.notice)
+                    state = _ObservedStream(notice)
+                    self._observed_streams[stream.creator_oid] = state
             else:
                 state.notice = notice
-            state.missing_polls = 0
-            if not state.live_notified:
-                # No cooldown: _ObservedStream already tracks this exact stream.
-                state.live_notified = self.notifier.notify(notice, cooldown=0)
+            state.offline_since = None
+            if resumed_before_confirmation:
+                state.live_notified = True
+            elif not state.live_notified:
+                state.live_notified = self.notifier.notify(
+                    notice,
+                    key=self._stream_notification_key(notice),
+                    cooldown=STREAM_NOTIFICATION_COOLDOWN_SECONDS,
+                )
             self._process_live_stream(stream)
 
         # This runs only after a complete successful status fetch and processing.
@@ -455,13 +528,16 @@ class LiveStreamMonitor:
         for creator_oid, state in list(self._observed_streams.items()):
             if creator_oid in seen:
                 continue
-            state.missing_polls = min(
-                self.OFFLINE_CONFIRMATION_POLLS, state.missing_polls + 1
-            )
-            if state.missing_polls < self.OFFLINE_CONFIRMATION_POLLS:
+            if state.offline_since is None:
+                state.offline_since = now
+                self._clear_stream_marker(state.notice, "blocked")
+            if now - state.offline_since < self.OFFLINE_DEBOUNCE_SECONDS:
                 continue
             # Keep the state only to retry a notice that could not be queued.
             if not offline_enabled or self._notify_stream_ended(state):
+                self._clear_stream_marker(state.notice, "blocked")
+                self._clear_stream_marker(state.notice, "recorded")
+                self._forget_live_dedup(state.notice)
                 del self._observed_streams[creator_oid]
         return monitored_live
 
@@ -470,6 +546,22 @@ class LiveStreamMonitor:
         return self.notifier.notify(notice, cooldown=0)
 
     def _process_live_stream(self, stream: LiveStream) -> None:
+        if self.recording_backend is not None:
+            with self._state_lock:
+                creator_profile = self.monitored_creators.get(stream.creator_oid)
+            if creator_profile is None:
+                return
+            try:
+                self.recording_backend.ensure_recording(
+                    stream, creator_profile.creator_name
+                )
+            except Exception as exc:
+                self.logger.error(
+                    f"Could not request container recording for "
+                    f"{creator_profile.creator_name}: {exc}"
+                )
+            return
+
         with self._state_lock:
             self._reset_download_retry_for_new_stream_locked(stream)
             self.latest_stream_oid_by_creator[stream.creator_oid] = stream.oid
@@ -563,7 +655,8 @@ class LiveStreamMonitor:
 
         creator_name = creator_profile.creator_name
         creator_oid = stream.creator_oid
-        output_dir = self._build_session_output_dir(creator_name)
+        recording_started_at = datetime.now(timezone.utc)
+        output_dir = self._build_session_output_dir(creator_name, recording_started_at)
 
         if self.min_free_disk_gb > 0:
             check_path = next(
@@ -589,8 +682,6 @@ class LiveStreamMonitor:
                         f"({required_bytes} bytes)"
                     )
                     return
-
-        recording_started_at = datetime.now(timezone.utc)
 
         self._update_creator_stream_state(stream)
         session = self._get_or_create_session(
@@ -728,6 +819,12 @@ class LiveStreamMonitor:
         """Refresh monitored creator metadata from the current config file."""
         runtime_config = read_config(self.config_path)
         self.api_client.set_base_url(runtime_config.api_base_url)
+        update_live_webhooks = getattr(self.notifier, "update_live_webhooks", None)
+        if callable(update_live_webhooks):
+            update_live_webhooks(runtime_config.live_webhook_urls)
+        set_api_base_url = getattr(self.recording_backend, "set_api_base_url", None)
+        if callable(set_api_base_url):
+            set_api_base_url(runtime_config.api_base_url)
         creator_profiles = runtime_config.creators
 
         with self._state_lock:
@@ -874,7 +971,9 @@ class LiveStreamMonitor:
                     suffix += 1
 
             session_prefix = self._make_session_prefix(recording_started_at)
-            output_dir = self._build_session_output_dir(creator_name)
+            output_dir = self._build_session_output_dir(
+                creator_name, recording_started_at
+            )
             self.sessions[session_key] = DownloadSession(
                 session_key=session_key,
                 creator_oid=stream.creator_oid,
@@ -912,8 +1011,21 @@ class LiveStreamMonitor:
             recording_started_at = recording_started_at.astimezone(timezone.utc)
         return f"{creator_oid}:{int(recording_started_at.timestamp() * 1000)}"
 
-    def _build_session_output_dir(self, creator_name: str) -> Path:
+    def _build_archive_output_dir(self, creator_name: str) -> Path:
         return Path.cwd() / StreamDownloader.ARCHIVE_DIR / creator_name
+
+    def _build_session_output_dir(
+        self, creator_name: str, recording_started_at: datetime
+    ) -> Path:
+        if self.staging_dir:
+            date_dir = recording_started_at.astimezone().strftime("%Y%m%d")
+            return (
+                Path(self.staging_dir)
+                / date_dir
+                / "rplay-live-dl"
+                / creator_name
+            )
+        return self._build_archive_output_dir(creator_name)
 
     def _make_session_prefix(self, recording_started_at: datetime) -> str:
         local_dt = recording_started_at.astimezone().replace(tzinfo=None)
@@ -1091,7 +1203,13 @@ class LiveStreamMonitor:
     def _log_auth_error(self, message: str) -> None:
         """Log auth errors once per failure streak; repeats go to DEBUG."""
         if not self._auth_error_notified:
-            self.notifier.notify(Notification(NotificationKind.AUTH_FAILED))
+            # 每次啟動用不同 key：重啟後可立即提醒，同一行程內仍保留一小時冷卻，
+            # 避免鑰匙取得成功又失敗時每次輪詢都洗版。
+            self.notifier.notify(
+                Notification(NotificationKind.AUTH_FAILED),
+                key=f"run:{self._notification_run_id}",
+                cooldown=3600,
+            )
         log = self.logger.debug if self._auth_error_notified else self.logger.error
         self._auth_error_notified = True
         log(message)
@@ -1099,7 +1217,11 @@ class LiveStreamMonitor:
     def _log_browser_check(self, message: str) -> None:
         """Notify and log once per blocked streak; repeats go to DEBUG."""
         if not self._browser_check_notified:
-            self.notifier.notify(Notification(NotificationKind.BROWSER_CHECK))
+            self.notifier.notify(
+                Notification(NotificationKind.BROWSER_CHECK),
+                key=f"run:{self._notification_run_id}",
+                cooldown=3600,
+            )
         log = self.logger.debug if self._browser_check_notified else self.logger.error
         self._browser_check_notified = True
         log(message)
@@ -1280,7 +1402,13 @@ class LiveStreamMonitor:
                 title=merge_job.title,
                 stream_start_time=merge_job.stream_start_time,
             )
-            temp_path = self._build_merge_temp_path(base_output_path)
+            if self.staging_dir:
+                temp_seed = merge_job.output_dir / f".{base_output_path.stem}.mp4"
+                temp_path = fit_filename_component_bytes(
+                    temp_seed, appended_suffix=".merging"
+                )
+            else:
+                temp_path = self._build_merge_temp_path(base_output_path)
             self._clear_stale_merge_temp(temp_path)
             self._run_ffmpeg_merge(
                 ts_files, temp_path, metadata=recording_metadata(merge_job)
@@ -1294,9 +1422,17 @@ class LiveStreamMonitor:
             # Install only after ffmpeg is done. The shared recovery helper
             # uses an atomic hardlink (or O_EXCL copy fallback) and retries a
             # suffix when another writer claims the name during the merge.
-            output_path = install_merge_output_without_overwrite(
-                self.logger, temp_path, base_output_path
-            )
+            if self.staging_dir:
+                output_path = publish_staged_output(
+                    self.logger,
+                    temp_path,
+                    base_output_path,
+                    reserve_bytes=int(self.merge_reserve_gb * 1024**3),
+                )
+            else:
+                output_path = install_merge_output_without_overwrite(
+                    self.logger, temp_path, base_output_path
+                )
 
             # The installer may use a copy fallback. Keep the raw inputs until the
             # final path is present and non-empty.

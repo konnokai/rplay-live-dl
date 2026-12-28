@@ -10,6 +10,7 @@ services:
       - ./config:/app/config
       - ./archive:/app/archive
       - ./logs:/app/logs
+      - ./state:/app/state
     restart: unless-stopped
     # LiveStreamMonitor.SHUTDOWN_BUDGET_SECONDS (600s) plus margin for the
     # child-process sweep. Docker's 10s default would SIGKILL mid-merge and

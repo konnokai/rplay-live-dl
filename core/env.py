@@ -24,7 +24,8 @@ def load_env() -> EnvConfig:
         other_errors = []
 
         for error in e.errors():
-            field = error.get("loc", [None])[0]
+            loc = error.get("loc") or ()
+            field = loc[0] if loc else None
             error_type = error.get("type", "")
 
             env_var = str(field).upper() if field else "UNKNOWN"

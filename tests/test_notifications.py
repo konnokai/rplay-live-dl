@@ -169,7 +169,8 @@ def test_context_detail_leads_the_guidance_on_its_own_line():
         "**🎬 Stream title**\n**Stream title**\n\n"
         "Not enough free disk space to merge.\n"
         "Available raw fragments are kept.\n"
-        "Check logs, fix the cause, then restart to retry."
+        "Check logs and fix the cause; restart retries local/staging "
+        "fragments, archive leftovers need manual recovery."
     )
 
 
@@ -316,6 +317,12 @@ def test_guidance_sentences_are_on_separate_lines(kind):
         assert (
             card["description"]
             == "Check subscription or viewing permissions.\nNo automatic retry for this stream."
+        )
+    if kind == "browser_check":
+        assert card["description"] == (
+            "RPlay's browser pass is missing or expired.\n"
+            "Automatic detection resumes once the pass provider updates it.\n"
+            "Record manually with `scripts/record_m3u8.sh` in the meantime."
         )
 
 
@@ -574,12 +581,18 @@ def observed_stream():
     )
 
 
-def test_offline_requires_two_missing_polls_and_notifies_once(monitor, monkeypatch):
+def test_offline_requires_debounce_and_notifies_once(monitor, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr("core.live_stream_monitor.monotonic", lambda: clock[0])
     monkeypatch.setattr(monitor, "_process_live_stream", Mock())
     monitor._process_live_streams([observed_stream()])
     monitor.notifier.notify.reset_mock()
     monitor._process_live_streams([])
     monitor.notifier.notify.assert_not_called()
+    clock[0] += monitor.OFFLINE_DEBOUNCE_SECONDS - 1
+    monitor._process_live_streams([])
+    monitor.notifier.notify.assert_not_called()
+    clock[0] += 1
     monitor._process_live_streams([])
     notice = monitor.notifier.notify.call_args.args[0]
     assert notice.kind == "offline"
@@ -598,11 +611,13 @@ def test_api_errors_do_not_advance_offline_confirmation_and_reappearance_resets_
     monitor._process_live_streams([observed_stream()])
     monitor.notifier.notify.reset_mock()
     monitor._process_live_streams([])
+    offline_since = monitor._observed_streams["c"].offline_since
+    assert offline_since is not None
     monitor.api_client.get_livestream_status.side_effect = RPlayAPIError("offline API")
     monitor._run_poll_cycle()
-    assert monitor._observed_streams["c"].missing_polls == 1
+    assert monitor._observed_streams["c"].offline_since == offline_since
     monitor._process_live_streams([observed_stream()])
-    assert monitor._observed_streams["c"].missing_polls == 0
+    assert monitor._observed_streams["c"].offline_since is None
     monitor._process_live_streams([])
     assert not [
         call
@@ -623,12 +638,15 @@ def test_removing_a_creator_is_not_a_stream_end(monitor, monkeypatch):
 
 
 def test_offline_can_be_enabled_without_live_notifications(monitor, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr("core.live_stream_monitor.monotonic", lambda: clock[0])
     monkeypatch.setattr(monitor, "_process_live_stream", Mock())
     monitor.notifier.notify.side_effect = (
         lambda event, **kwargs: event.kind == "offline"
     )
     monitor._process_live_streams([observed_stream()])
     monitor._process_live_streams([])
+    clock[0] += monitor.OFFLINE_DEBOUNCE_SECONDS
     monitor._process_live_streams([])
     assert [call.args[0].kind for call in monitor.notifier.notify.call_args_list] == [
         "live",
@@ -638,11 +656,14 @@ def test_offline_can_be_enabled_without_live_notifications(monitor, monkeypatch)
 
 
 def test_failed_offline_enqueue_retries_on_next_poll(monitor, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr("core.live_stream_monitor.monotonic", lambda: clock[0])
     monkeypatch.setattr(monitor, "_process_live_stream", Mock())
     monitor._process_live_streams([observed_stream()])
     monitor.notifier.notify.reset_mock()
     monitor.notifier.notify.return_value = False
     monitor._process_live_streams([])
+    clock[0] += monitor.OFFLINE_DEBOUNCE_SECONDS
     monitor._process_live_streams([])
     assert "c" in monitor._observed_streams
     monitor.notifier.notify.return_value = True
@@ -702,10 +723,13 @@ def test_insufficient_merge_space_adds_card_context(monitor, tmp_path):
 def test_offline_state_is_dropped_when_offline_events_are_disabled(
     monitor, monkeypatch
 ):
+    clock = [1000.0]
+    monkeypatch.setattr("core.live_stream_monitor.monotonic", lambda: clock[0])
     monkeypatch.setattr(monitor, "_process_live_stream", Mock())
     monitor.notifier.accepts.side_effect = lambda kind: kind != "offline"
     monitor._process_live_streams([observed_stream()])
     monitor._process_live_streams([])
+    clock[0] += monitor.OFFLINE_DEBOUNCE_SECONDS
     monitor._process_live_streams([])
     assert not monitor._observed_streams
     kinds = [call.args[0].kind for call in monitor.notifier.notify.call_args_list]
